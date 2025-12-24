@@ -8,4 +8,4 @@ osmpbf = "0.3.8"
 osmpbfreader = "0.19.1"
 dashmap = "6"
 rayon = "1.10"
-redb = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
