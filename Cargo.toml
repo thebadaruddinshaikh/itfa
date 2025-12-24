@@ -1,0 +1,11 @@
+[package]
+name = "itfa"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+osmpbf = "0.3.8"
+osmpbfreader = "0.19.1"
+dashmap = "6"
+rayon = "1.10"
+redb = "2"
