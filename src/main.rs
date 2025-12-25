@@ -107,21 +107,27 @@ struct TileData {
 }
 
 fn main() {
-    let pbf_path = "africa-251220.osm.pbf";
+    let pbf_path = "australia-oceania-251223.osm.pbf";
     let output_dir = "tiles";
-    let zoom_level: u8 = 8; // Lower zoom = fewer tiles, faster processing
+    // Generate multiple zoom levels for proper zooming
+    let zoom_levels: Vec<u8> = vec![4, 5, 6, 7, 8, 9, 10];
 
     // Set rayon thread count (optional - uses all cores by default)
     println!("=== OSM PBF to Tiles Preprocessor ===\n");
     println!("Input: {}", pbf_path);
     println!("Output: {}/", output_dir);
-    println!("Zoom level: {}", zoom_level);
+    println!("Zoom levels: {:?}", zoom_levels);
     println!("Threads: {} (parallel processing enabled)", rayon::current_num_threads());
     println!();
 
     // Check available memory and warn user
     println!("⚠️  Warning: This will use ~15-20GB of RAM for node indexing.");
-    println!("   Processing Africa's 1.3B nodes with parallel I/O...\n");
+    println!("   Processing with parallel I/O...\n");
+
+    // Clean output directory once at the start
+    println!("Cleaning output directory...");
+    let _ = fs::remove_dir_all(output_dir);
+    fs::create_dir_all(output_dir).expect("failed to create output directory");
 
     // Step 1: First pass - Index all node coordinates (memory-optimized)
     println!("Pass 1: Indexing node coordinates...");
@@ -137,28 +143,36 @@ fn main() {
     let mem_mb = (node_coords.len() * 16) / (1024 * 1024); // ~16 bytes per entry
     println!("  Estimated memory usage: ~{} MB\n", mem_mb);
 
-    // Step 2: Second pass - Build tiles
-    println!("Pass 2: Building tiles at zoom level {}...", zoom_level);
-    let start = std::time::Instant::now();
-    let tiles = build_tiles(pbf_path, &node_coords, zoom_level);
-    println!(
-        "  Generated {} tiles in {:.1}s\n",
-        tiles.len(),
-        start.elapsed().as_secs_f64()
-    );
+    // Step 2 & 3: Build and write tiles for each zoom level
+    for zoom_level in &zoom_levels {
+        println!("=== Zoom Level {} ===", zoom_level);
+        
+        // Build tiles
+        println!("  Building tiles...");
+        let start = std::time::Instant::now();
+        let tiles = build_tiles(pbf_path, &node_coords, *zoom_level);
+        println!(
+            "  Generated {} tiles in {:.1}s",
+            tiles.len(),
+            start.elapsed().as_secs_f64()
+        );
 
-    // Step 3: Write tiles to disk
-    println!("Pass 3: Writing tiles to disk...");
-    let start = std::time::Instant::now();
-    write_tiles(&tiles, output_dir);
-    println!(
-        "  Done! Tiles written to '{}/' in {:.1}s\n",
-        output_dir,
-        start.elapsed().as_secs_f64()
-    );
+        // Write tiles to disk
+        println!("  Writing tiles to disk...");
+        let start = std::time::Instant::now();
+        write_tiles(&tiles, output_dir);
+        println!(
+            "  Done in {:.1}s\n",
+            start.elapsed().as_secs_f64()
+        );
+        
+        // Print stats for this zoom level
+        let total_nodes: usize = tiles.values().map(|t| t.nodes.len()).sum();
+        let total_ways: usize = tiles.values().map(|t| t.ways.len()).sum();
+        println!("  Stats: {} tiles, {} nodes, {} ways\n", tiles.len(), total_nodes, total_ways);
+    }
 
-    // Print stats
-    print_stats(&tiles);
+    println!("=== All zoom levels complete! ===");
 }
 
 /// First pass: Build a compact map of node_id -> (lat, lon) using parallel processing
@@ -201,6 +215,143 @@ fn index_nodes_compact(pbf_path: &str) -> DashMap<i64, CompactCoord> {
     node_coords
 }
 
+/// Check if a node (POI) should be included at this zoom level
+fn should_include_node(tags: &[(String, String)], zoom: u8) -> bool {
+    // Helper to get tag value
+    let get_tag = |key: &str| -> Option<&str> {
+        tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    };
+
+    // Places - filter by type and zoom
+    if let Some(place) = get_tag("place") {
+        return match place {
+            "continent" | "country" | "state" => true,
+            "city" => zoom >= 4,
+            "town" => zoom >= 6,
+            "village" => zoom >= 8,
+            "suburb" | "neighbourhood" | "hamlet" => zoom >= 9,
+            "locality" | "isolated_dwelling" => zoom >= 10,
+            _ => zoom >= 8,
+        };
+    }
+
+    // Natural features
+    if let Some(natural) = get_tag("natural") {
+        return match natural {
+            "peak" | "volcano" => zoom >= 6,
+            "bay" | "strait" | "cape" => zoom >= 5,
+            "beach" | "cliff" | "reef" => zoom >= 8,
+            _ => zoom >= 9,
+        };
+    }
+
+    // Amenities - only at higher zoom
+    if get_tag("amenity").is_some() {
+        return zoom >= 9;
+    }
+
+    // Shops - only at high zoom
+    if get_tag("shop").is_some() {
+        return zoom >= 10;
+    }
+
+    // Tourism
+    if let Some(tourism) = get_tag("tourism") {
+        return match tourism {
+            "attraction" => zoom >= 7,
+            _ => zoom >= 9,
+        };
+    }
+
+    // Default: include at higher zoom levels
+    zoom >= 9
+}
+
+/// Check if a way should be included at this zoom level
+fn should_include_way(tags: &[(String, String)], zoom: u8) -> bool {
+    // Helper to get tag value
+    let get_tag = |key: &str| -> Option<&str> {
+        tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    };
+
+    // Highways - filter by importance
+    if let Some(highway) = get_tag("highway") {
+        return match highway {
+            "motorway" | "motorway_link" => true,  // Always show
+            "trunk" | "trunk_link" => zoom >= 5,
+            "primary" | "primary_link" => zoom >= 6,
+            "secondary" | "secondary_link" => zoom >= 7,
+            "tertiary" | "tertiary_link" => zoom >= 8,
+            "residential" | "living_street" => zoom >= 10,
+            "service" | "track" | "path" | "footway" | "cycleway" => zoom >= 10,
+            _ => zoom >= 9,
+        };
+    }
+
+    // Natural features (coastlines, water)
+    if let Some(natural) = get_tag("natural") {
+        return match natural {
+            "coastline" => true,  // Always show coastlines
+            "water" => zoom >= 5,
+            "wood" | "forest" => zoom >= 7,
+            "beach" | "wetland" => zoom >= 8,
+            _ => zoom >= 8,
+        };
+    }
+
+    // Waterways
+    if let Some(waterway) = get_tag("waterway") {
+        return match waterway {
+            "river" => zoom >= 5,
+            "canal" => zoom >= 7,
+            "stream" => zoom >= 9,
+            _ => zoom >= 9,
+        };
+    }
+
+    // Railways
+    if let Some(railway) = get_tag("railway") {
+        return match railway {
+            "rail" => zoom >= 6,
+            "subway" | "light_rail" => zoom >= 8,
+            _ => zoom >= 9,
+        };
+    }
+
+    // Boundaries
+    if let Some(boundary) = get_tag("boundary") {
+        return match boundary {
+            "administrative" => {
+                // Check admin_level
+                if let Some(level) = get_tag("admin_level") {
+                    match level {
+                        "2" => true,  // Country borders always
+                        "3" | "4" => zoom >= 4,  // States/provinces
+                        "5" | "6" => zoom >= 6,
+                        _ => zoom >= 8,
+                    }
+                } else {
+                    zoom >= 6
+                }
+            }
+            _ => zoom >= 7,
+        };
+    }
+
+    // Landuse - only at higher zoom
+    if get_tag("landuse").is_some() {
+        return zoom >= 8;
+    }
+
+    // Buildings - only at highest zoom
+    if get_tag("building").is_some() {
+        return zoom >= 10;
+    }
+
+    // Default: include at zoom 8+
+    zoom >= 8
+}
+
 /// Second pass: Process all elements and assign to tiles (parallel)
 fn build_tiles(
     pbf_path: &str,
@@ -228,8 +379,8 @@ fn build_tiles(
                             .map(|(k, v)| (k.to_string(), v.to_string()))
                             .collect();
 
-                        // Only include nodes with tags (POIs)
-                        if !tags.is_empty() {
+                        // Only include nodes with tags (POIs) that pass the zoom filter
+                        if !tags.is_empty() && should_include_node(&tags, zoom) {
                             let tp = TilePoint::lat_lon_to_tile(node.lat(), node.lon(), zoom);
                             tiles.entry(tp.coord()).or_default().nodes.push((tp.lx, tp.ly, tags));
                             node_count.fetch_add(1, Ordering::Relaxed);
@@ -241,7 +392,8 @@ fn build_tiles(
                             .map(|(k, v)| (k.to_string(), v.to_string()))
                             .collect();
 
-                        if !tags.is_empty() {
+                        // Only include nodes that pass the zoom filter
+                        if !tags.is_empty() && should_include_node(&tags, zoom) {
                             let tp = TilePoint::lat_lon_to_tile(node.lat(), node.lon(), zoom);
                             tiles.entry(tp.coord()).or_default().nodes.push((tp.lx, tp.ly, tags));
                             node_count.fetch_add(1, Ordering::Relaxed);
@@ -254,8 +406,8 @@ fn build_tiles(
                             .map(|(k, v)| (k.to_string(), v.to_string()))
                             .collect();
 
-                        // Skip ways without tags
-                        if tags.is_empty() {
+                        // Skip ways without tags or that don't pass the zoom filter
+                        if tags.is_empty() || !should_include_way(&tags, zoom) {
                             return;
                         }
 
@@ -314,8 +466,9 @@ fn build_tiles(
 
 /// Write tiles to disk in a simple text format (parallel)
 fn write_tiles(tiles: &HashMap<utils::TileCoord, TileData>, output_dir: &str) {
-    // Clean output directory
-    let _ = fs::remove_dir_all(output_dir);
+    // NOTE: Don't remove the output directory - we're writing multiple zoom levels!
+    // Create output directory if it doesn't exist
+    let _ = fs::create_dir_all(output_dir);
 
     // First, create all necessary directories (must be sequential)
     let dirs: std::collections::HashSet<_> = tiles
